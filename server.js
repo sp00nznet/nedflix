@@ -982,7 +982,14 @@ function getDefaultSettings() {
 }
 
 // Authentication middleware
+// LAN_TOKEN: shared secret for clients that can't do TLS + cookies (the 3DS app).
+// ponytail: one token, full user access, sent in cleartext over HTTP on the LAN; per-device tokens if it leaves home.
+const LAN_TOKEN = process.env.LAN_TOKEN;
 function ensureAuthenticated(req, res, next) {
+    if (LAN_TOKEN && req.query.token === LAN_TOKEN) {
+        req.user = req.user || { id: 'lan-token', displayName: 'LAN client', isAllowed: true };
+        return next();
+    }
     if (req.isAuthenticated()) {
         return next();
     }
@@ -1380,7 +1387,7 @@ app.get('/api/video-transcode', ensureAuthenticated, async (req, res) => {
             const probe = spawn('ffprobe', [
                 '-v', 'quiet',
                 '-print_format', 'json',
-                '-show_streams',
+                '-show_streams', '-show_format',
                 normalizedPath
             ]);
             let output = '';
@@ -1400,6 +1407,7 @@ app.get('/api/video-transcode', ensureAuthenticated, async (req, res) => {
 
         const videoStream = probeResult.streams?.find(s => s.codec_type === 'video');
         const audioStream = probeResult.streams?.find(s => s.codec_type === 'audio');
+        if (probeResult.format?.duration) res.setHeader('X-Duration', String(probeResult.format.duration));  // 3DS seek bar
         videoCodec = videoStream?.codec_name;
         audioCodec = audioStream?.codec_name;
         console.log(`Transcoding: video=${videoCodec}, audio=${audioCodec}`);
@@ -1422,7 +1430,29 @@ app.get('/api/video-transcode', ensureAuthenticated, async (req, res) => {
         ? ['-c:a', 'copy']
         : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2'];
 
-    const ffmpegArgs = [
+    // ?profile=3ds&track=v|a: 3DS wifi is 802.11g (~1-2 Mbps real). Two plain streams so the
+    // 3DS app needs no demuxer: v = raw H.264 Annex B, 400x240 Baseline (New 3DS MVD), 24fps, 440k;
+    // a = WAV IMA-ADPCM 24kHz stereo (4 bits/sample = 192k, a few lines to decode). ~630k total.
+    // ponytail: hardcoded bitrates; add knobs if the wifi wants less.
+    const is3ds = req.query.profile === '3ds';
+    const audioOnly = req.query.track === 'a';
+    if (is3ds) { res.setHeader('Content-Type', audioOnly ? 'audio/wav' : 'video/h264'); res.removeHeader('Transfer-Encoding'); }
+
+    const ffmpegArgs = is3ds ? [
+        '-hide_banner', '-loglevel', 'error',
+        '-ss', String(startTime),
+        '-i', normalizedPath,
+        ...(audioOnly ? [
+            '-map', '0:a:0', '-c:a', 'adpcm_ima_wav', '-ar', '24000', '-ac', '2', '-f', 'wav'
+        ] : [
+            '-map', '0:v:0', '-an',
+            '-vf', 'scale=400:240:force_original_aspect_ratio=decrease,pad=400:240:(ow-iw)/2:(oh-ih)/2,fps=24,transpose=1',  // pre-rotated: MVD writes straight into the 240x400 top framebuffer
+            '-c:v', 'libx264', '-profile:v', 'baseline', '-level', '3.0', '-preset', 'veryfast',
+            '-b:v', '440k', '-maxrate', '440k', '-bufsize', '880k', '-g', '48', '-pix_fmt', 'yuv420p',
+            '-f', 'h264'
+        ]),
+        'pipe:1'
+    ] : [
         '-hide_banner',
         '-loglevel', 'error',
         '-ss', String(startTime),      // Input seeking (faster)
@@ -2581,6 +2611,7 @@ async function startServer() {
         // HTTP redirect server
         const redirectApp = express();
         redirectApp.all('*', (req, res) => {
+            if (LAN_TOKEN && req.query.token === LAN_TOKEN) return app(req, res);  // 3DS app: plain HTTP
             res.redirect(`https://${req.hostname}:${HTTPS_PORT}${req.url}`);
         });
         http.createServer(redirectApp).listen(PORT, () => {
