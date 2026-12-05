@@ -675,7 +675,31 @@ static void wait_quit(void) {
 	while (aptMainLoop()) { gspWaitForVBlank(); hidScanInput(); if (hidKeysDown() & KEY_START) break; }
 }
 
-int main(void) {
+// Started by BENTO (or anything else) with a .3dsx as argv[1]: that program starts again when we quit, through
+// Luma3DS's homebrew loader, the way BENTO launches us.
+static Result hbldr_buf(Handle h, u32 cmd, const void *buf, u32 size) {
+	u32 *c = getThreadCommandBuffer();
+	c[0] = IPC_MakeHeader(cmd, 0, 2);
+	c[1] = IPC_Desc_StaticBuffer(size, cmd == 2 ? 0 : 1);
+	c[2] = (u32)buf;
+	Result r = svcSendSyncRequest(h);
+	return R_SUCCEEDED(r) ? (Result)c[1] : r;
+}
+
+static void go_back(const char *path) {
+	Handle h;
+	if (R_FAILED(svcConnectToPort(&h, "hb:ldr"))) return;
+	static u32 av[0x400 / 4];
+	av[0] = 1;
+	snprintf((char *)&av[1], sizeof av - 4, "%s", path);
+	const char *target = strncmp(path, "sdmc:", 5) ? path : path + 5;
+	Result r = hbldr_buf(h, 2, target, strlen(target) + 1);
+	if (R_SUCCEEDED(r)) r = hbldr_buf(h, 3, av, sizeof av);
+	svcCloseHandle(h);
+	if (R_SUCCEEDED(r)) aptSetChainloaderToSelf();
+}
+
+int main(int argc, char **argv) {
 	osSetSpeedupEnable(true);
 	gfxInit(GSP_RGB565_OES, GSP_BGR8_OES, false);
 	font = consoleGetDefault()->font.gfx;
@@ -728,5 +752,6 @@ out:
 	ndspExit();
 	socExit();
 	gfxExit();
+	if (argc > 1 && strstr(argv[1], ".3dsx")) go_back(argv[1]);
 	return 0;
 }
